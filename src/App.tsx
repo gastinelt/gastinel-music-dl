@@ -18,6 +18,7 @@ import {
   Search,
   Volume,
 } from '@getpapillon/papicons';
+import Setup from './Setup';
 
 declare global {
   interface Window {
@@ -252,6 +253,7 @@ export default function App() {
   });
   const [quality, setQuality] = useState<string>('mp3_320');
   const [savingConfig, setSavingConfig] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
 
   const [urlInput, setUrlInput] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
@@ -295,14 +297,12 @@ export default function App() {
       .then((cfg) => {
         setConfig({ ...cfg, audio_quality: cfg.audio_quality || 'mp3_320' });
         setQuality(cfg.audio_quality || 'mp3_320');
-        if (!cfg.configured) {
-          setTab('settings');
-        }
         if (!cfg.navidrome_music_dir) {
           setAutoNavidrome(false);
         }
+        setConfigLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => setConfigLoaded(true));
 
     refreshPlaylists();
 
@@ -599,6 +599,21 @@ export default function App() {
       )}
     </section>
   );
+
+  if (configLoaded && !config.configured) {
+    return (
+      <Setup
+        initial={config}
+        onDone={(cfg) => {
+          setConfig(cfg);
+          setQuality(cfg.audio_quality);
+          setAutoNavidrome(Boolean(cfg.navidrome_music_dir));
+          setTab('download');
+          refreshPlaylists();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="app-shell">

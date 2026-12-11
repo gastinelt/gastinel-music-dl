@@ -502,6 +502,69 @@ fn cancel_job(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Teste un serveur Navidrome pour l'écran de première configuration :
+/// connexion TCP puis, en http, une requête GET / dont le code doit être < 500.
+#[tauri::command]
+async fn test_navidrome(url: String) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let raw = url.trim();
+    let (is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, raw)
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return Err("Adresse vide".to_string());
+    }
+    let with_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:{}", host_port, if is_https { 443 } else { 80 })
+    };
+    let addr = with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("Adresse invalide : {}", e))?
+        .next()
+        .ok_or_else(|| "Adresse introuvable".to_string())?;
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    if is_https {
+        return Ok(true);
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        host_port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    Ok(code > 0 && code < 500)
+}
+
+/// Indique si un dossier existe (écran de première configuration).
+#[tauri::command]
+fn folder_exists(path: String) -> bool {
+    let p = path.trim();
+    !p.is_empty() && std::path::Path::new(p).is_dir()
+}
+
 #[tauri::command]
 fn open_target(target: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -575,6 +638,8 @@ pub fn run() {
             get_job_status,
             cancel_job,
             open_target,
+            test_navidrome,
+            folder_exists,
         ])
         .run(tauri::generate_context!())
         .expect("Erreur lors du démarrage de Gastinel Music Downloader");
