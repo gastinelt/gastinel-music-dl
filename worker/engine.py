@@ -20,15 +20,47 @@ if hasattr(sys.stderr, "reconfigure"):
 else:
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
+import base64
 import requests
 import yt_dlp
+from mutagen import File as MutagenFile
+from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, TALB, TIT2, TPE1, TRCK
 from mutagen.mp3 import MP3
+from mutagen.oggopus import OggOpus
 
 LOCAL_MUSIC_ROOT = os.environ.get("GMD_LOCAL_DIR") or os.path.join(os.path.expanduser("~"), "Music")
 NAVIDROME_MUSIC_ROOT = os.environ.get("GMD_NAVIDROME_DIR") or ""
 USER_PLAYLISTS_ROOT = os.environ.get("GMD_USER_PLAYLISTS_DIR") or ""
 NAVIDROME_URL = os.environ.get("GMD_NAVIDROME_URL") or ""
+DEFAULT_AUDIO_QUALITY = os.environ.get("GMD_AUDIO_QUALITY") or "mp3_320"
+
+AUDIO_EXTENSIONS = (".mp3", ".opus", ".flac")
+
+# YouTube (déc. 2026) : le client "android" ne renvoie plus que des images (SABR)
+# et le client "web" exige un moteur JavaScript. On laisse yt-dlp choisir ses
+# clients par défaut et on lui donne Node (deno n'étant pas installé).
+YTDLP_YOUTUBE_OPTS = {}
+if shutil.which("deno") is None and shutil.which("node"):
+    YTDLP_YOUTUBE_OPTS["js_runtimes"] = {"node": {}}
+
+QUALITY_PROFILES = {
+    "mp3_320": {"ext": "mp3", "codec": "mp3", "quality": "0", "bytes_per_sec": 34_000, "label": "MP3 320 kbps"},
+    "mp3_192": {"ext": "mp3", "codec": "mp3", "quality": "192", "bytes_per_sec": 24_000, "label": "MP3 192 kbps"},
+    "opus": {"ext": "opus", "codec": "opus", "quality": "0", "bytes_per_sec": 18_000, "label": "Opus (léger)"},
+    "flac": {"ext": "flac", "codec": "flac", "quality": "0", "bytes_per_sec": 115_000, "label": "FLAC (sans perte)"},
+}
+
+
+def get_quality_profile(quality_key: str = None) -> dict:
+    key = (quality_key or DEFAULT_AUDIO_QUALITY or "mp3_320").strip().lower()
+    if key not in QUALITY_PROFILES:
+        key = "mp3_320"
+    return {"key": key, **QUALITY_PROFILES[key]}
+
+
+def is_audio_file(name: str) -> bool:
+    return name.lower().endswith(AUDIO_EXTENSIONS)
 
 BAD_KEYWORDS = [
     "live",
@@ -63,11 +95,12 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "Sans titre"
 
 
-def estimate_track_bytes(duration_sec: int, is_deezer: bool) -> int:
-    """Estimate MP3 320k VBR0 + HD cover size in bytes before downloading."""
+def estimate_track_bytes(duration_sec: int, has_hd_cover: bool, quality_key: str = None) -> int:
+    """Estimate audio file + cover size in bytes before downloading."""
+    prof = get_quality_profile(quality_key)
     dur = duration_sec if duration_sec and duration_sec > 0 else 165
-    cover_overhead = 180_000 if is_deezer else 150_000
-    return int(dur * 34_000 + cover_overhead)
+    cover_overhead = 180_000 if has_hd_cover else 150_000
+    return int(dur * prof["bytes_per_sec"] + cover_overhead)
 
 
 def get_disk_free_bytes(path: str) -> int:
@@ -102,9 +135,9 @@ def check_navidrome_online() -> bool:
 
 
 def resolve_url(url: str) -> str:
-    """Resolve short links such as link.deezer.com/s/... or deezer.page.link."""
+    """Resolve short links such as link.deezer.com/s/..., spotify.link/..., deezer.page.link."""
     url = url.strip()
-    if any(h in url.lower() for h in ("link.deezer.com", "deezer.page.link", "bit.ly", "tinyurl.com")):
+    if any(h in url.lower() for h in ("link.deezer.com", "deezer.page.link", "spotify.link", "spoti.fi", "bit.ly", "tinyurl.com")):
         try:
             r = requests.get(
                 url,
@@ -211,14 +244,213 @@ def fetch_deezer_metadata(kind: str, res_id: str) -> dict:
     }
 
 
-def fetch_ytdlp_metadata(url: str) -> dict:
+def parse_spotify_resource(url: str):
+    """Return (kind, resource_id) if url points to Spotify playlist/album/track."""
+    m = re.search(
+        r"open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?(playlist|album|track)/([A-Za-z0-9]+)",
+        url,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).lower(), m.group(2)
+    return None, None
+
+
+def fetch_spotify_metadata(kind: str, res_id: str, quality_key: str = None) -> dict:
+    """Fetch public Spotify playlist, album or track metadata from embed JSON without API key."""
+    prof = get_quality_profile(quality_key)
+    ext = prof["ext"]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    }
+    r = requests.get(f"https://open.spotify.com/embed/{kind}/{res_id}", headers=headers, timeout=15)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Impossible de lire ce lien Spotify (HTTP {r.status_code}).")
+    html_text = r.content.decode("utf-8", errors="replace")
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html_text)
+    if not m:
+        raise RuntimeError("Métadonnées Spotify introuvables (lien privé ou invalide).")
+
+    payload = json.loads(m.group(1))
+    ent = payload.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
+    if not ent:
+        raise RuntimeError("Contenu Spotify vide ou inaccessible.")
+
+    title = (ent.get("name") or ent.get("title") or f"Spotify {res_id}").replace("\xa0", " ").strip()
+    imgs = (ent.get("visualIdentity") or {}).get("image") or []
+    cover = imgs[-1].get("url", "") if imgs else ""
+    if not cover and ent.get("coverArt"):
+        sources = ent["coverArt"].get("sources") or []
+        if sources:
+            cover = sources[-1].get("url", "")
+
+    raw_tracks = ent.get("trackList") or []
+    if not raw_tracks and kind == "track":
+        artists_list = [a.get("name", "").strip() for a in (ent.get("artists") or []) if a.get("name")]
+        single_artist = ", ".join(artists_list) or ent.get("subtitle") or "Artiste inconnu"
+        raw_tracks = [
+            {
+                "title": ent.get("name") or ent.get("title") or "Sans titre",
+                "subtitle": single_artist,
+                "duration": ent.get("duration") or 0,
+            }
+        ]
+
+    parsed_tracks = []
+    for idx, t in enumerate(raw_tracks, 1):
+        t_title = (t.get("title") or "Sans titre").replace("\xa0", " ").strip()
+        artist = (t.get("subtitle") or "Inconnu").replace("\xa0", " ").strip()
+        dur = int((t.get("duration") or 0) / 1000)
+        safe_base = sanitize_filename(f"{artist} - {t_title}")
+        parsed_tracks.append(
+            {
+                "index": idx,
+                "source": "spotify",
+                "needs_yt_match": True,
+                "title": t_title,
+                "artist": artist,
+                "album": title,
+                "duration": dur,
+                "cover_url": cover,
+                "filename": f"{safe_base}.{ext}",
+                "estimated_bytes": estimate_track_bytes(dur, bool(cover), quality_key),
+                "url": "",
+            }
+        )
+
+    return {
+        "source": "spotify",
+        "kind": kind,
+        "title": title,
+        "suggested_folder": sanitize_filename(title),
+        "cover_url": cover,
+        "tracks": parsed_tracks,
+    }
+
+
+def parse_apple_resource(url: str):
+    """Return (kind, res_id) if url points to Apple Music playlist/album/song."""
+    m = re.search(
+        r"music\.apple\.com/[a-z]{2}/(playlist|album|song)/[^/]+/([a-zA-Z0-9._-]+)",
+        url,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).lower(), m.group(2)
+    return None, None
+
+
+def fetch_apple_metadata(url: str, kind: str, res_id: str, quality_key: str = None) -> dict:
+    """Fetch public Apple Music playlist, album or song metadata from serialized-server-data."""
+    prof = get_quality_profile(quality_key)
+    ext = prof["ext"]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    }
+    r = requests.get(url, headers=headers, timeout=15)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Impossible de lire ce lien Apple Music (HTTP {r.status_code}).")
+    html_text = r.content.decode("utf-8", errors="replace")
+    m = re.search(r'<script type="application/json" id="serialized-server-data">(.*?)</script>', html_text)
+    if not m:
+        raise RuntimeError("Métadonnées Apple Music introuvables sur cette page.")
+
+    data = json.loads(m.group(1))
+    page_title = ""
+    page_cover = ""
+    raw_items = []
+    seen_ids = set()
+
+    def format_artwork(art_obj) -> str:
+        if not isinstance(art_obj, dict):
+            return ""
+        d = art_obj.get("dictionary") or art_obj
+        u = d.get("url") or ""
+        if not u:
+            return ""
+        return u.replace("{w}", "1000").replace("{h}", "1000").replace("{f}", "jpg")
+
+    def walk(obj):
+        nonlocal page_title, page_cover
+        if isinstance(obj, dict):
+            if not page_title and obj.get("title") and obj.get("description") and obj.get("artwork"):
+                page_title = str(obj.get("title") or "").strip()
+                page_cover = format_artwork(obj.get("artwork"))
+            if "title" in obj and "duration" in obj and isinstance(obj.get("duration"), (int, float)) and obj["duration"] > 0:
+                tid = str(obj.get("id") or obj.get("title"))
+                if tid not in seen_ids:
+                    seen_ids.add(tid)
+                    raw_items.append(obj)
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+
+    walk(data)
+    if not page_title:
+        m_title = re.search(r"<title>(.*?)</title>", html_text, re.S)
+        if m_title:
+            page_title = re.sub(r"\s*[-–—]\s*Apple Music.*$", "", m_title.group(1)).strip()
+    if not page_title:
+        page_title = f"Apple Music {res_id}"
+
+    parsed_tracks = []
+    for idx, t in enumerate(raw_items, 1):
+        t_title = (t.get("title") or "Sans titre").strip()
+        artist = (t.get("artistName") or "").strip()
+        if not artist:
+            subs = t.get("subtitleLinks") or []
+            if subs and isinstance(subs[0], dict):
+                artist = (subs[0].get("title") or "").strip()
+        if not artist:
+            artist = "Inconnu"
+
+        album = page_title
+        terts = t.get("tertiaryLinks") or []
+        if terts and isinstance(terts[0], dict) and terts[0].get("title"):
+            album = str(terts[0]["title"]).strip()
+
+        dur = int((t.get("duration") or 0) / 1000)
+        t_cover = format_artwork(t.get("artwork")) or page_cover
+        safe_base = sanitize_filename(f"{artist} - {t_title}")
+        parsed_tracks.append(
+            {
+                "index": idx,
+                "source": "apple",
+                "needs_yt_match": True,
+                "title": t_title,
+                "artist": artist,
+                "album": album,
+                "duration": dur,
+                "cover_url": t_cover,
+                "filename": f"{safe_base}.{ext}",
+                "estimated_bytes": estimate_track_bytes(dur, bool(t_cover), quality_key),
+                "url": "",
+            }
+        )
+
+    if not page_cover and parsed_tracks:
+        page_cover = parsed_tracks[0].get("cover_url") or ""
+
+    return {
+        "source": "apple",
+        "kind": kind,
+        "title": page_title,
+        "suggested_folder": sanitize_filename(page_title),
+        "cover_url": page_cover,
+        "tracks": parsed_tracks,
+    }
+
+
+def fetch_ytdlp_metadata(url: str, quality_key: str = None) -> dict:
     """Extract playlist or single track metadata from YouTube / SoundCloud / etc."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
         "ignoreerrors": True,
-        "extractor_args": {"youtube": {"player_client": ["web", "android"]}},
+        **YTDLP_YOUTUBE_OPTS,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -275,8 +507,8 @@ def fetch_ytdlp_metadata(url: str) -> dict:
                 "album": pl_title,
                 "duration": dur,
                 "cover_url": thumb_url,
-                "filename": f"{file_base}.mp3",
-                "estimated_bytes": estimate_track_bytes(dur, False),
+                "filename": f"{file_base}.{get_quality_profile(quality_key)['ext']}",
+                "estimated_bytes": estimate_track_bytes(dur, False, quality_key),
                 "url": vid_url,
             }
         )
@@ -295,13 +527,26 @@ def fetch_ytdlp_metadata(url: str) -> dict:
     }
 
 
-def analyze_url_data(raw_url: str) -> dict:
+def analyze_url_data(raw_url: str, quality_key: str = None) -> dict:
+    prof = get_quality_profile(quality_key)
+    ext = prof["ext"]
     resolved = resolve_url(raw_url)
-    kind, res_id = parse_deezer_resource(resolved)
-    if kind and res_id:
-        data = fetch_deezer_metadata(kind, res_id)
+    d_kind, d_id = parse_deezer_resource(resolved)
+    s_kind, s_id = parse_spotify_resource(resolved)
+    a_kind, a_id = parse_apple_resource(resolved)
+
+    if d_kind and d_id:
+        data = fetch_deezer_metadata(d_kind, d_id)
+        for tr in data["tracks"]:
+            tr["needs_yt_match"] = True
+            tr["filename"] = re.sub(r"\.[a-z0-9]+$", f".{ext}", tr["filename"])
+            tr["estimated_bytes"] = estimate_track_bytes(tr["duration"], bool(tr.get("cover_url")), quality_key)
+    elif s_kind and s_id:
+        data = fetch_spotify_metadata(s_kind, s_id, quality_key)
+    elif a_kind and a_id:
+        data = fetch_apple_metadata(resolved, a_kind, a_id, quality_key)
     else:
-        data = fetch_ytdlp_metadata(resolved)
+        data = fetch_ytdlp_metadata(resolved, quality_key)
 
     folder_path = os.path.join(LOCAL_MUSIC_ROOT, data["suggested_folder"])
     existing_count = 0
@@ -357,7 +602,7 @@ def find_best_youtube_url(artist: str, title: str, target_dur: int) -> str:
         "extract_flat": True,
         "socket_timeout": 20,
         "retries": 3,
-        "extractor_args": {"youtube": {"player_client": ["web", "android"]}},
+        **YTDLP_YOUTUBE_OPTS,
     }
     queries = [
         f"ytsearch5:{artist} - {title} official audio",
@@ -388,35 +633,103 @@ def find_best_youtube_url(artist: str, title: str, target_dur: int) -> str:
     return f"https://www.youtube.com/watch?v={best_entry['id']}"
 
 
-def tag_mp3(mp3_path: str, idx: int, total: int, title: str, artist: str, album: str, cover_url: str) -> None:
+def _fetch_cover_bytes(cover_url: str) -> tuple[bytes, str] | None:
+    if not cover_url:
+        return None
     try:
-        audio = MP3(mp3_path)
-        if audio.tags is None:
-            audio.add_tags()
-        tags = audio.tags
-        tags.delall("TIT2")
-        tags.delall("TPE1")
-        tags.delall("TALB")
-        tags.delall("TRCK")
-        if cover_url:
-            tags.delall("APIC")
-
-        tags.add(TIT2(encoding=3, text=title))
-        tags.add(TPE1(encoding=3, text=artist))
-        tags.add(TALB(encoding=3, text=album))
-        tags.add(TRCK(encoding=3, text=f"{idx}/{total}"))
-
-        if cover_url:
-            try:
-                r = requests.get(cover_url, timeout=10)
-                if r.status_code == 200 and len(r.content) > 1000:
-                    mime = "image/png" if r.content[:4] == b"\x89PNG" else "image/jpeg"
-                    tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=r.content))
-            except Exception:
-                pass
-        audio.save(v2_version=3)
+        r = requests.get(cover_url, timeout=10)
+        if r.status_code == 200 and len(r.content) > 1000:
+            mime = "image/png" if r.content[:4] == b"\x89PNG" else "image/jpeg"
+            return r.content, mime
     except Exception:
         pass
+    return None
+
+
+def tag_audio(audio_path: str, ext: str, idx: int, total: int, title: str, artist: str, album: str, cover_url: str) -> None:
+    ext = ext.lower()
+    cover_data = _fetch_cover_bytes(cover_url)
+    try:
+        if ext == ".mp3":
+            audio = MP3(audio_path)
+            if audio.tags is None:
+                audio.add_tags()
+            tags = audio.tags
+            tags.delall("TIT2")
+            tags.delall("TPE1")
+            tags.delall("TALB")
+            tags.delall("TRCK")
+            if cover_data:
+                tags.delall("APIC")
+
+            tags.add(TIT2(encoding=3, text=title))
+            tags.add(TPE1(encoding=3, text=artist))
+            tags.add(TALB(encoding=3, text=album))
+            tags.add(TRCK(encoding=3, text=f"{idx}/{total}"))
+
+            if cover_data:
+                data, mime = cover_data
+                tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
+            audio.save(v2_version=3)
+        elif ext == ".flac":
+            audio = FLAC(audio_path)
+            audio["title"] = title
+            audio["artist"] = artist
+            audio["album"] = album
+            audio["tracknumber"] = str(idx)
+            audio["tracktotal"] = str(total)
+            if cover_data:
+                data, mime = cover_data
+                pic = Picture()
+                pic.type = 3
+                pic.mime = mime
+                pic.desc = "Cover"
+                pic.data = data
+                audio.clear_pictures()
+                audio.add_picture(pic)
+            audio.save()
+        elif ext == ".opus":
+            audio = OggOpus(audio_path)
+            audio["title"] = title
+            audio["artist"] = artist
+            audio["album"] = album
+            audio["tracknumber"] = f"{idx}/{total}"
+            if cover_data:
+                data, mime = cover_data
+                pic = Picture()
+                pic.type = 3
+                pic.mime = mime
+                pic.desc = "Cover"
+                pic.data = data
+                audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+            audio.save()
+    except Exception:
+        pass
+
+
+def _read_audio_extinf(filepath: str, fallback_title: str) -> tuple[int, str]:
+    dur = -1
+    title_str = fallback_title
+    try:
+        audio = MutagenFile(filepath)
+        if audio is not None:
+            if audio.info and getattr(audio.info, "length", None):
+                dur = int(audio.info.length)
+            tags = getattr(audio, "tags", None)
+            if tags:
+                if filepath.lower().endswith(".mp3"):
+                    t_tag = str(tags.get("TIT2", ""))
+                    a_tag = str(tags.get("TPE1", ""))
+                else:
+                    t_vals = tags.get("title") or []
+                    a_vals = tags.get("artist") or []
+                    t_tag = str(t_vals[0]) if t_vals else ""
+                    a_tag = str(a_vals[0]) if a_vals else ""
+                if a_tag and t_tag:
+                    title_str = f"{a_tag} - {t_tag}"
+    except Exception:
+        pass
+    return dur, title_str
 
 
 def write_m3u8_files(folder_name: str, tracks: list, write_navidrome: bool = False) -> dict:
@@ -475,12 +788,12 @@ def run_navidrome_sync(folder_name: str, start_time: float = None) -> dict:
     dst_dir = os.path.join(NAVIDROME_MUSIC_ROOT, "Phonk", folder_name) if is_phonk_sub else os.path.join(NAVIDROME_MUSIC_ROOT, folder_name)
     os.makedirs(dst_dir, exist_ok=True)
 
-    mp3_files = sorted([f for f in os.listdir(src_dir) if f.lower().endswith(".mp3")])
-    total_files = len(mp3_files)
-    total_bytes = sum(os.path.getsize(os.path.join(src_dir, f)) for f in mp3_files)
+    audio_files = sorted([f for f in os.listdir(src_dir) if is_audio_file(f)])
+    total_files = len(audio_files)
+    total_bytes = sum(os.path.getsize(os.path.join(src_dir, f)) for f in audio_files)
 
     sync_tracks = []
-    for idx, fname in enumerate(mp3_files, 1):
+    for idx, fname in enumerate(audio_files, 1):
         fsize = os.path.getsize(os.path.join(src_dir, fname))
         sync_tracks.append(
             {
@@ -502,7 +815,7 @@ def run_navidrome_sync(folder_name: str, start_time: float = None) -> dict:
     sync_start = time.time()
     last_emit = 0.0
 
-    for idx, fname in enumerate(mp3_files):
+    for idx, fname in enumerate(audio_files):
         tr = sync_tracks[idx]
         src_file = os.path.join(src_dir, fname)
         dst_file = os.path.join(dst_dir, fname)
@@ -558,19 +871,7 @@ def run_navidrome_sync(folder_name: str, start_time: float = None) -> dict:
     # Generate M3U8 pointing cleanly relative to /music in Navidrome
     lines = ["#EXTM3U"]
     for tr in sync_tracks:
-        dur = -1
-        title_str = tr["title"]
-        try:
-            audio = MP3(os.path.join(src_dir, tr["filename"]))
-            if audio.info and audio.info.length:
-                dur = int(audio.info.length)
-            if audio.tags:
-                t_tag = str(audio.tags.get("TIT2", ""))
-                a_tag = str(audio.tags.get("TPE1", ""))
-                if a_tag and t_tag:
-                    title_str = f"{a_tag} - {t_tag}"
-        except Exception:
-            pass
+        dur, title_str = _read_audio_extinf(os.path.join(src_dir, tr["filename"]), tr["title"])
         lines.append(f"#EXTINF:{dur},{title_str}")
         lines.append(f"{rel_prefix}/{tr['filename']}")
 
@@ -618,7 +919,8 @@ def run_navidrome_sync(folder_name: str, start_time: float = None) -> dict:
     }
 
 
-def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
+def run_download(url: str, folder_name: str, auto_navidrome: bool, quality_key: str = None) -> None:
+    prof = get_quality_profile(quality_key)
     start_time = time.time()
     emit(
         {
@@ -639,7 +941,7 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
         }
     )
 
-    analysis = analyze_url_data(url)
+    analysis = analyze_url_data(url, prof["key"])
     folder_name = sanitize_filename(folder_name or analysis["suggested_folder"])
     target_dir = os.path.join(LOCAL_MUSIC_ROOT, folder_name)
     os.makedirs(target_dir, exist_ok=True)
@@ -660,6 +962,7 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
             {
                 "index": tr["index"],
                 "source": tr["source"],
+                "needs_yt_match": bool(tr.get("needs_yt_match")),
                 "title": tr["title"],
                 "artist": tr["artist"],
                 "album": tr["album"],
@@ -752,7 +1055,8 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
             ts["percent"] = 1.0
 
         target_url = ts["url"]
-        if ts["source"] == "deezer":
+        needs_match = ts.get("needs_yt_match") or ts["source"] in ("deezer", "spotify", "apple")
+        if needs_match:
             target_url = find_best_youtube_url(ts["artist"], ts["title"], ts["duration"])
             if not target_url:
                 with state_lock:
@@ -769,7 +1073,7 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
             return
 
         base_no_ext = os.path.splitext(ts["filename"])[0]
-        mp3_path = os.path.join(target_dir, ts["filename"])
+        audio_path = os.path.join(target_dir, ts["filename"])
         out_tmpl = os.path.join(target_dir, f"{base_no_ext}.%(ext)s")
 
         def hook(d):
@@ -798,24 +1102,39 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
             "socket_timeout": 20,
             "retries": 3,
             "fragment_retries": 3,
-            "extractor_args": {"youtube": {"player_client": ["web", "android"]}},
+            **YTDLP_YOUTUBE_OPTS,
             "progress_hooks": [hook],
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "0",
+                    "preferredcodec": prof["codec"],
+                    "preferredquality": prof["quality"],
                 }
             ],
         }
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([target_url])
-            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 30_000:
-                if ts["source"] == "deezer":
-                    tag_mp3(
-                        mp3_path,
+            # YouTube renvoie parfois un 403 ou « format not available » ponctuel :
+            # une nouvelle extraction (nouvelles URL signées) suffit le plus souvent.
+            for attempt in range(3):
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([target_url])
+                    break
+                except yt_dlp.utils.DownloadError as dl_exc:
+                    msg = str(dl_exc)
+                    transient = "403" in msg or "format is not available" in msg
+                    if attempt == 2 or not transient:
+                        raise
+                    with state_lock:
+                        ts["downloaded_bytes"] = 0
+                        ts["percent"] = 1.0
+                    time.sleep(2 + attempt * 3)
+            if os.path.exists(audio_path) and os.path.getsize(audio_path) > 30_000:
+                if needs_match:
+                    tag_audio(
+                        audio_path,
+                        prof["ext"],
                         ts["index"],
                         total_tracks,
                         ts["title"],
@@ -824,19 +1143,17 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
                         ts["cover_url"],
                     )
                 else:
-                    # Ensure YouTube track has at least basic title/artist if missing
-                    try:
-                        audio = MP3(mp3_path)
-                        if audio.tags is None:
-                            audio.add_tags()
-                        if not audio.tags.get("TIT2"):
-                            audio.tags.add(TIT2(encoding=3, text=ts["title"]))
-                        if not audio.tags.get("TPE1"):
-                            audio.tags.add(TPE1(encoding=3, text=ts["artist"]))
-                        audio.save(v2_version=3)
-                    except Exception:
-                        pass
-                final_size = os.path.getsize(mp3_path)
+                    tag_audio(
+                        audio_path,
+                        prof["ext"],
+                        ts["index"],
+                        total_tracks,
+                        ts["title"],
+                        ts["artist"],
+                        ts["album"] or folder_name,
+                        ts["cover_url"],
+                    )
+                final_size = os.path.getsize(audio_path)
                 with state_lock:
                     ts["status"] = "done"
                     ts["size_bytes"] = final_size
@@ -846,7 +1163,7 @@ def run_download(url: str, folder_name: str, auto_navidrome: bool) -> None:
             else:
                 with state_lock:
                     ts["status"] = "error"
-                    ts["error"] = "Fichier MP3 non généré"
+                    ts["error"] = f"Fichier {prof['ext'].upper()} non généré"
                     ts["speed_bps"] = 0.0
         except Exception as exc:
             with state_lock:
@@ -884,10 +1201,10 @@ def list_local_playlists() -> dict:
     def inspect_folder(folder_path: str, display_name: str, is_phonk_sub: bool):
         if not os.path.isdir(folder_path):
             return
-        mp3s = [f for f in os.listdir(folder_path) if f.lower().endswith(".mp3")]
-        if not mp3s:
+        audio_files = [f for f in os.listdir(folder_path) if is_audio_file(f)]
+        if not audio_files:
             return
-        total_bytes = sum(os.path.getsize(os.path.join(folder_path, f)) for f in mp3s)
+        total_bytes = sum(os.path.getsize(os.path.join(folder_path, f)) for f in audio_files)
         m3u_name = f"{sanitize_filename(display_name)}.m3u8"
         has_local_m3u = os.path.isfile(os.path.join(LOCAL_MUSIC_ROOT, m3u_name)) or os.path.isfile(
             os.path.join(LOCAL_MUSIC_ROOT, "Phonk", m3u_name)
@@ -900,7 +1217,7 @@ def list_local_playlists() -> dict:
         )
         nas_count = 0
         if os.path.isdir(nas_dir):
-            nas_count = len([f for f in os.listdir(nas_dir) if f.lower().endswith(".mp3")])
+            nas_count = len([f for f in os.listdir(nas_dir) if is_audio_file(f)])
         nas_m3u = os.path.isfile(os.path.join(NAVIDROME_MUSIC_ROOT, m3u_name))
         if is_phonk_sub and not nas_m3u:
             nas_m3u = os.path.isfile(os.path.join(NAVIDROME_MUSIC_ROOT, "phonk_all.m3u8"))
@@ -911,12 +1228,12 @@ def list_local_playlists() -> dict:
                 "local_path": folder_path,
                 "nas_path": nas_dir,
                 "is_phonk_sub": is_phonk_sub,
-                "track_count": len(mp3s),
+                "track_count": len(audio_files),
                 "total_bytes": total_bytes,
                 "has_local_m3u": has_local_m3u,
                 "nas_track_count": nas_count,
                 "nas_has_m3u": nas_m3u,
-                "synced": nas_count >= len(mp3s) and nas_m3u,
+                "synced": nas_count >= len(audio_files) and nas_m3u,
             }
         )
 
@@ -945,29 +1262,17 @@ def list_local_playlists() -> dict:
 
 
 def rebuild_m3u8_for_playlist(folder_name: str, sync_nav: bool) -> dict:
-    """Rebuild M3U8 playlist file from all MP3s currently inside the target folder."""
+    """Rebuild M3U8 playlist file from all audio files currently inside the target folder."""
     src_dir = resolve_local_playlist_dir(folder_name)
     if not os.path.isdir(src_dir):
         raise RuntimeError(f"Dossier introuvable : {src_dir}")
     is_phonk_sub = os.path.normcase(os.path.dirname(src_dir)) == os.path.normcase(os.path.join(LOCAL_MUSIC_ROOT, "Phonk"))
     rel_prefix = f"Phonk/{folder_name}" if is_phonk_sub else folder_name
 
-    mp3_files = sorted([f for f in os.listdir(src_dir) if f.lower().endswith(".mp3")])
+    audio_files = sorted([f for f in os.listdir(src_dir) if is_audio_file(f)])
     lines = ["#EXTM3U"]
-    for fname in mp3_files:
-        dur = -1
-        title_str = os.path.splitext(fname)[0]
-        try:
-            audio = MP3(os.path.join(src_dir, fname))
-            if audio.info and audio.info.length:
-                dur = int(audio.info.length)
-            if audio.tags:
-                t_tag = str(audio.tags.get("TIT2", ""))
-                a_tag = str(audio.tags.get("TPE1", ""))
-                if a_tag and t_tag:
-                    title_str = f"{a_tag} - {t_tag}"
-        except Exception:
-            pass
+    for fname in audio_files:
+        dur, title_str = _read_audio_extinf(os.path.join(src_dir, fname), os.path.splitext(fname)[0])
         lines.append(f"#EXTINF:{dur},{title_str}")
         lines.append(f"{rel_prefix}/{fname}")
 
@@ -992,7 +1297,7 @@ def rebuild_m3u8_for_playlist(folder_name: str, sync_nav: bool) -> dict:
             f.write(m3u_content)
         out_paths["navidrome"] = nas_m3u
 
-    return {"folder_name": folder_name, "track_count": len(mp3_files), "paths": out_paths}
+    return {"folder_name": folder_name, "track_count": len(audio_files), "paths": out_paths}
 
 
 def main():
@@ -1005,7 +1310,8 @@ def main():
         if cmd == "analyze":
             if len(sys.argv) < 3:
                 raise RuntimeError("URL manquante")
-            data = analyze_url_data(sys.argv[2])
+            quality = sys.argv[3] if len(sys.argv) > 3 else None
+            data = analyze_url_data(sys.argv[2], quality)
             emit({"type": "analysis", "data": data})
         elif cmd == "download":
             if len(sys.argv) < 3:
@@ -1013,7 +1319,8 @@ def main():
             url = sys.argv[2]
             folder = sys.argv[3] if len(sys.argv) > 3 else ""
             auto_nav = (sys.argv[4] == "1") if len(sys.argv) > 4 else False
-            run_download(url, folder, auto_nav)
+            quality = sys.argv[5] if len(sys.argv) > 5 else None
+            run_download(url, folder, auto_nav, quality)
         elif cmd == "sync_navidrome":
             if len(sys.argv) < 3:
                 raise RuntimeError("Nom de dossier manquant")

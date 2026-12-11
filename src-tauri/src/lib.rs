@@ -55,8 +55,32 @@ fn find_worker_script() -> Result<PathBuf, String> {
     Err("Script moteur introuvable (worker/engine.py)".to_string())
 }
 
+/// Interpréteur Python du moteur. yt-dlp >= 2026.12 (correctifs YouTube) exige
+/// Python 3.11+ : on passe par le lanceur `py -3` (dernier Python 3 installé)
+/// plutôt que `python`, qui peut pointer sur un 3.10. `GMD_PYTHON` force un chemin.
+fn python_launcher() -> &'static (String, Vec<String>) {
+    static LAUNCHER: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
+    LAUNCHER.get_or_init(|| {
+        if let Ok(p) = std::env::var("GMD_PYTHON") {
+            if !p.trim().is_empty() {
+                return (p, Vec::new());
+            }
+        }
+        let mut probe = Command::new("py");
+        probe.args(["-3", "-c", "import yt_dlp"]);
+        #[cfg(windows)]
+        probe.creation_flags(CREATE_NO_WINDOW);
+        if probe.output().map(|o| o.status.success()).unwrap_or(false) {
+            return ("py".to_string(), vec!["-3".to_string()]);
+        }
+        ("python".to_string(), Vec::new())
+    })
+}
+
 fn build_python_command(script: &PathBuf, args: &[&str], cfg: &AppConfig) -> Command {
-    let mut cmd = Command::new("python");
+    let (exe, pre_args) = python_launcher();
+    let mut cmd = Command::new(exe);
+    cmd.args(pre_args);
     cmd.arg("-u").arg(script);
     for a in args {
         cmd.arg(a);
@@ -66,6 +90,7 @@ fn build_python_command(script: &PathBuf, args: &[&str], cfg: &AppConfig) -> Com
     cmd.env("GMD_NAVIDROME_DIR", &cfg.navidrome_music_dir);
     cmd.env("GMD_USER_PLAYLISTS_DIR", &cfg.user_playlists_dir);
     cmd.env("GMD_NAVIDROME_URL", &cfg.navidrome_url);
+    cmd.env("GMD_AUDIO_QUALITY", &cfg.audio_quality);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -135,8 +160,9 @@ fn save_app_config(cfg: AppConfig) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn analyze_url(url: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_sync_worker(&["analyze", url.trim()]))
+async fn analyze_url(url: String, quality: Option<String>) -> Result<Value, String> {
+    let q = quality.unwrap_or_else(|| load_config().audio_quality);
+    tauri::async_runtime::spawn_blocking(move || run_sync_worker(&["analyze", url.trim(), q.trim()]))
         .await
         .map_err(|e| format!("Erreur tâche analyse: {}", e))?
 }
@@ -256,8 +282,10 @@ fn start_download(
     url: String,
     folder_name: String,
     auto_navidrome: bool,
+    quality: Option<String>,
 ) -> Result<(), String> {
     let auto_flag = if auto_navidrome { "1" } else { "0" };
+    let q = quality.unwrap_or_else(|| load_config().audio_quality);
     spawn_background_job(
         app,
         state,
@@ -267,6 +295,7 @@ fn start_download(
             url.trim().to_string(),
             folder_name.trim().to_string(),
             auto_flag.to_string(),
+            q,
         ],
     )
 }
@@ -278,9 +307,15 @@ fn start_merge_download(
     url: String,
     target_playlist: String,
     auto_navidrome: bool,
+    quality: Option<String>,
 ) -> Result<(), String> {
     let script = find_worker_script()?;
-    let cfg = load_config();
+    let mut cfg = load_config();
+    if let Some(q) = quality {
+        if !q.trim().is_empty() {
+            cfg.audio_quality = q;
+        }
+    }
 
     let mut guard = state.job.lock().map_err(|_| "Verrou d'état occupé")?;
     if guard.running {

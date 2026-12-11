@@ -34,8 +34,16 @@ interface AppConfig {
   navidrome_music_dir: string;
   navidrome_url: string;
   user_playlists_dir: string;
+  audio_quality: string;
   configured: boolean;
 }
+
+const QUALITY_OPTIONS = [
+  { value: 'mp3_320', label: 'MP3 320 kbps' },
+  { value: 'mp3_192', label: 'MP3 192 kbps' },
+  { value: 'opus', label: 'Opus (léger)' },
+  { value: 'flac', label: 'FLAC (sans perte)' },
+] as const;
 
 interface TrackItem {
   index: number;
@@ -150,15 +158,6 @@ async function invokeTauri<T>(cmd: string, args: Record<string, unknown> = {}): 
   return fn<T>(cmd, args);
 }
 
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes < 0) return '—';
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) {
-    return `${(mb / 1024).toFixed(2)} Go (${mb.toFixed(0)} Mo)`;
-  }
-  return `${mb.toFixed(1)} Mo`;
-}
-
 function formatBytesShort(bytes: number): string {
   if (!bytes || bytes < 0) return '—';
   const mb = bytes / (1024 * 1024);
@@ -173,12 +172,6 @@ function formatSpeed(bps: number): string {
   const mbs = bps / (1024 * 1024);
   if (mbs >= 1) return `${mbs.toFixed(1)} Mo/s`;
   return `${(bps / 1024).toFixed(0)} Ko/s`;
-}
-
-function formatRamSpeed(mbps: number): string {
-  if (!mbps || mbps <= 0) return '0 Mo/s';
-  if (mbps >= 1024) return `${(mbps / 1024).toFixed(2)} Go/s`;
-  return `${mbps.toFixed(1)} Mo/s`;
 }
 
 function formatDuration(sec: number): string {
@@ -200,9 +193,9 @@ function statusLabel(st?: string): { text: string; cls: string } {
     case 'skipped':
       return { text: 'Déjà présent', cls: 'badge-ok' };
     case 'downloading':
-      return { text: 'Téléchargement', cls: 'badge-accent' };
+      return { text: 'En cours', cls: 'badge-accent' };
     case 'tagging':
-      return { text: 'MP3 & Tags ID3', cls: 'badge-warn' };
+      return { text: 'Conversion', cls: 'badge-accent' };
     case 'error':
       return { text: 'Erreur', cls: 'badge-err' };
     default:
@@ -254,8 +247,10 @@ export default function App() {
     navidrome_music_dir: '',
     navidrome_url: '',
     user_playlists_dir: '',
+    audio_quality: 'mp3_320',
     configured: false,
   });
+  const [quality, setQuality] = useState<string>('mp3_320');
   const [savingConfig, setSavingConfig] = useState(false);
 
   const [urlInput, setUrlInput] = useState('');
@@ -298,7 +293,8 @@ export default function App() {
   useEffect(() => {
     invokeTauri<AppConfig>('get_config')
       .then((cfg) => {
-        setConfig(cfg);
+        setConfig({ ...cfg, audio_quality: cfg.audio_quality || 'mp3_320' });
+        setQuality(cfg.audio_quality || 'mp3_320');
         if (!cfg.configured) {
           setTab('settings');
         }
@@ -354,10 +350,10 @@ export default function App() {
               setInfoMsg('Synchronisation Navidrome terminée.');
             } else if (jobMode === 'merge_download') {
               setInfoMsg(
-                'Fusion terminée avec vérification bit-à-bit en RAM (aucun doublon ajouté).'
+                'Fusion terminée, aucun doublon ajouté.'
               );
             } else {
-              setInfoMsg(`Téléchargement terminé dans ${config.local_music_dir}.`);
+              setInfoMsg('Téléchargement terminé.');
             }
           }
           refreshPlaylists();
@@ -394,7 +390,7 @@ export default function App() {
     }
   };
 
-  const handleAnalyze = async (e?: React.FormEvent) => {
+  const handleAnalyze = async (e?: React.FormEvent, overrideQuality?: string) => {
     if (e) e.preventDefault();
     const cleaned = urlInput.trim();
     if (!cleaned) return;
@@ -403,7 +399,8 @@ export default function App() {
     setDedupReport(null);
     setAnalyzing(true);
     try {
-      const data = await invokeTauri<AnalysisData>('analyze_url', { url: cleaned });
+      const q = overrideQuality ?? quality;
+      const data = await invokeTauri<AnalysisData>('analyze_url', { url: cleaned, quality: q });
       setAnalysis(data);
       setFolderName(data.suggested_folder || 'Nouvelle Playlist');
     } catch (err) {
@@ -450,12 +447,14 @@ export default function App() {
           url: urlInput.trim(),
           targetPlaylist: chosenName,
           autoNavidrome: autoNavidrome && Boolean(config.navidrome_music_dir.trim()),
+          quality,
         });
       } else {
         await invokeTauri('start_download', {
           url: urlInput.trim(),
           folderName: chosenName,
           autoNavidrome: autoNavidrome && Boolean(config.navidrome_music_dir.trim()),
+          quality,
         });
       }
       setJobRunning(true);
@@ -501,7 +500,7 @@ export default function App() {
       const rep = await invokeTauri<DedupReport>('scan_playlist_duplicates', { playlistName });
       setDedupReport(rep);
       setInfoMsg(
-        `Contrôle RAM terminé sur "${playlistName}" : ${rep.duplicates_skipped} doublon(s) détecté(s) à ${formatRamSpeed(rep.speed_mbps)}.`
+        `${rep.duplicates_skipped} doublon(s) trouvé(s) dans "${playlistName}".`
       );
     } catch (err) {
       setErrorMsg(String(err));
@@ -538,20 +537,77 @@ export default function App() {
   const navOnline = playlistsData?.navidrome_online ?? analysis?.navidrome_online ?? false;
   const hasNavUrl = Boolean(config.navidrome_url.trim());
   const hasNavDir = Boolean(config.navidrome_music_dir.trim());
+  const qualityLabel = QUALITY_OPTIONS.find((o) => o.value === quality)?.label ?? quality;
+  const canMerge = Boolean(playlistsData && playlistsData.playlists.length > 0);
+  const failedCount = progress?.failed_tracks ?? 0;
+  const showRetry =
+    Boolean(analysis) && !jobRunning && progress?.phase === 'done' && failedCount > 0 && destMode === 'new';
+
+  const phaseInfo = (() => {
+    switch (progress?.phase) {
+      case 'analyzing':
+        return { icon: <Clock size={16} />, text: progress.message || 'Préparation…' };
+      case 'ram_dedup':
+        return { icon: <Archive size={16} />, text: 'Vérification anti-doublon' };
+      case 'navidrome_sync':
+        return { icon: <Globe size={16} />, text: 'Synchronisation Navidrome' };
+      case 'done':
+        return { icon: <Check size={16} />, text: 'Terminé' };
+      default:
+        return { icon: <ArrowDownBox size={16} />, text: 'Téléchargement' };
+    }
+  })();
+
+  const renderDedup = (rep: DedupReport) => (
+    <section className="card">
+      <div className="section-head">
+        <div className="section-title">
+          <Archive size={16} />
+          <span className="ellipsis">Doublons — {rep.target_playlist}</span>
+        </div>
+        <button type="button" className="icon-btn" onClick={() => setDedupReport(null)} title="Fermer">
+          <Cross size={14} />
+        </button>
+      </div>
+      <div className="stats">
+        <Stat value={rep.scanned_files} label="fichiers analysés" />
+        <Stat value={rep.duplicates_skipped} label="doublons exacts" />
+        <Stat value={rep.added_files} label="ajoutés" />
+        <Stat value={formatBytesShort(rep.bytes_verified_ram)} label={`comparés en ${rep.duration_ms} ms`} />
+      </div>
+      {rep.duplicates.length > 0 && (
+        <div className="table-wrap scroll-sm">
+          <table>
+            <thead>
+              <tr>
+                <th>Doublon</th>
+                <th className="hide-sm">Identique à</th>
+                <th className="col-num">Taille</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rep.duplicates.map((d, i) => (
+                <tr key={`${d.candidate_file}-${i}`}>
+                  <td className="ellipsis-cell">{d.candidate_file}</td>
+                  <td className="ellipsis-cell muted hide-sm">{d.existing_file}</td>
+                  <td className="col-num tabular">{formatBytesShort(d.size_bytes)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <div className="brand-icon">
-            <Volume size={20} />
+            <Volume size={18} />
           </div>
-          <div>
-            <div className="brand-title">Gastinel Music Downloader</div>
-            <div className="brand-sub">
-              Deezer, YouTube, SoundCloud — Déduplication RAM Rust &amp; Navidrome
-            </div>
-          </div>
+          <span className="brand-title">Gastinel Music Downloader</span>
         </div>
 
         <nav className="nav-tabs">
@@ -559,9 +615,10 @@ export default function App() {
             type="button"
             className={`nav-tab ${tab === 'download' ? 'active' : ''}`}
             onClick={() => setTab('download')}
+            title="Télécharger"
           >
             <ArrowDownBox size={16} />
-            <span>Télécharger</span>
+            <span className="nav-label">Télécharger</span>
           </button>
           <button
             type="button"
@@ -570,17 +627,19 @@ export default function App() {
               setTab('navidrome');
               refreshPlaylists();
             }}
+            title="Playlists"
           >
             <ListIcon size={16} />
-            <span>Playlists &amp; Navidrome</span>
+            <span className="nav-label">Playlists</span>
           </button>
           <button
             type="button"
             className={`nav-tab ${tab === 'settings' ? 'active' : ''}`}
             onClick={() => setTab('settings')}
+            title="Réglages"
           >
             <Gears size={16} />
-            <span>Configuration</span>
+            <span className="nav-label">Réglages</span>
           </button>
         </nav>
 
@@ -590,11 +649,10 @@ export default function App() {
               type="button"
               className={`pill ${navOnline ? 'online' : 'offline'}`}
               onClick={() => openTarget(config.navidrome_url)}
-              title="Ouvrir Navidrome dans le navigateur"
+              title={`Navidrome ${navOnline ? 'en ligne' : 'hors ligne'} — ouvrir`}
             >
               <span className="dot" />
-              <span>Navidrome {navOnline ? 'En ligne' : 'Hors ligne'}</span>
-              <ExternalLink size={13} />
+              <span className="pill-label">Navidrome</span>
             </button>
           )}
           {config.local_music_dir && (
@@ -605,7 +663,6 @@ export default function App() {
               title={`Ouvrir ${config.local_music_dir}`}
             >
               <Folder size={14} />
-              <span>Dossier local</span>
             </button>
           )}
         </div>
@@ -614,83 +671,92 @@ export default function App() {
       <main className="content">
         {!config.configured && tab !== 'settings' && (
           <div className="alert alert-info">
-            <Info size={18} />
+            <Info size={16} />
             <span>
-              Première utilisation : vérifie tes dossiers (dossier local ou Navidrome) dans
-              l&apos;onglet <strong>Configuration</strong>.
+              Première utilisation : choisis ton dossier de musique dans <strong>Réglages</strong>.
             </span>
           </div>
         )}
 
         {errorMsg && (
           <div className="alert alert-err">
-            <AlertCircle size={18} />
-            <span>{errorMsg}</span>
+            <AlertCircle size={16} />
+            <span className="grow">{errorMsg}</span>
+            <button type="button" className="icon-btn" onClick={() => setErrorMsg(null)} title="Fermer">
+              <Cross size={13} />
+            </button>
           </div>
         )}
         {infoMsg && (
           <div className="alert alert-ok">
-            <Check size={18} />
-            <span>{infoMsg}</span>
+            <Check size={16} />
+            <span className="grow">{infoMsg}</span>
+            <button type="button" className="icon-btn" onClick={() => setInfoMsg(null)} title="Fermer">
+              <Cross size={13} />
+            </button>
           </div>
         )}
 
         {tab === 'download' && (
           <>
-            <section className="card">
-              <form className="url-bar" onSubmit={handleAnalyze}>
-                <div className="input-wrap">
-                  <span className="input-icon">
-                    <LinkIcon size={17} />
-                  </span>
-                  <input
-                    className="text-input"
-                    type="text"
-                    placeholder="Colle un lien Deezer (playlist, album, titre), YouTube ou SoundCloud..."
-                    value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
-                    disabled={analyzing || jobRunning}
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={!urlInput.trim() || analyzing || jobRunning}
-                >
-                  <Search size={16} />
-                  <span>{analyzing ? 'Analyse en cours...' : 'Analyser'}</span>
-                </button>
-              </form>
-            </section>
+            <form className="url-bar" onSubmit={handleAnalyze}>
+              <div className="input-wrap">
+                <span className="input-icon">
+                  <LinkIcon size={16} />
+                </span>
+                <input
+                  className="text-input"
+                  type="text"
+                  placeholder="Lien Deezer, Spotify, Apple Music, YouTube ou SoundCloud"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  disabled={analyzing || jobRunning}
+                />
+              </div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!urlInput.trim() || analyzing || jobRunning}
+              >
+                <Search size={16} />
+                <span>{analyzing ? 'Analyse…' : 'Analyser'}</span>
+              </button>
+            </form>
 
             {analysis && (
               <section className="card">
-                <div className="analysis-grid">
-                  <div className="analysis-left">
-                    {analysis.cover_url ? (
-                      <img className="cover-lg" src={analysis.cover_url} alt={analysis.title} />
-                    ) : (
-                      <div className="cover-placeholder">
-                        <Volume size={26} />
-                      </div>
-                    )}
-                    <div>
-                      <div className="meta-title">{analysis.title}</div>
-                      <div className="meta-tags">
-                        <span className="badge badge-accent">{analysis.source.toUpperCase()}</span>
-                        <span className="badge">{analysis.track_count} morceaux</span>
-                        <span className="badge">
-                          Durée {formatDuration(analysis.total_duration_sec)}
-                        </span>
-                        {analysis.existing_count > 0 && destMode === 'new' && (
-                          <span className="badge badge-ok">
-                            {analysis.existing_count} déjà présent(s)
-                          </span>
-                        )}
-                      </div>
+                <div className="analysis-head">
+                  {analysis.cover_url ? (
+                    <img className="cover-lg" src={analysis.cover_url} alt="" />
+                  ) : (
+                    <div className="cover-lg cover-placeholder">
+                      <Volume size={22} />
+                    </div>
+                  )}
+                  <div className="analysis-meta">
+                    <div className="meta-title">{analysis.title}</div>
+                    <div className="meta-line">
+                      <span className="badge badge-accent">{analysis.source.toUpperCase()}</span>
+                      <span>{analysis.track_count} morceaux</span>
+                      <span className="sep">·</span>
+                      <span>{formatDuration(analysis.total_duration_sec)}</span>
+                      <span className="sep">·</span>
+                      <span>≈ {formatBytesShort(analysis.estimated_total_bytes)}</span>
+                      {analysis.existing_count > 0 && destMode === 'new' && (
+                        <>
+                          <span className="sep">·</span>
+                          <span className="ok-text">{analysis.existing_count} déjà présents</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="meta-line muted small">
+                      Libre : {formatBytesShort(analysis.q_free_bytes)} en local
+                      {hasNavDir && <> · {formatBytesShort(analysis.y_free_bytes)} sur Navidrome</>}
                     </div>
                   </div>
+                </div>
 
+                <div className="form-row">
                   <div className="mode-switch">
                     <button
                       type="button"
@@ -704,81 +770,59 @@ export default function App() {
                       type="button"
                       className={`mode-btn ${destMode === 'existing' ? 'active' : ''}`}
                       onClick={() => setDestMode('existing')}
-                      disabled={jobRunning || !(playlistsData && playlistsData.playlists.length > 0)}
+                      disabled={jobRunning || !canMerge}
                     >
                       Ajouter à une existante
                     </button>
                   </div>
-                </div>
 
-                <div className="kpis">
-                  <div className="kpi-box">
-                    <div className="kpi-label">Poids estimé avant téléchargement</div>
-                    <div className="kpi-val tabular">
-                      {formatBytes(analysis.estimated_total_bytes)}
-                    </div>
-                    <div className="kpi-sub">MP3 320k VBR + pochettes HD</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Morceaux à récupérer</div>
-                    <div className="kpi-val tabular">
-                      {destMode === 'new'
-                        ? `${analysis.track_count - analysis.existing_count} / ${analysis.track_count}`
-                        : `${analysis.track_count} (tri RAM Rust)`}
-                    </div>
-                    <div className="kpi-sub">
-                      {destMode === 'new'
-                        ? `${analysis.existing_count} ignorés si déjà présents`
-                        : 'Contrôle bit-à-bit anti-doublon'}
-                    </div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Espace libre local</div>
-                    <div className="kpi-val tabular">
-                      {formatBytesShort(analysis.q_free_bytes)}
-                    </div>
-                    <div className="kpi-sub">{config.local_music_dir || 'Non défini'}</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Espace libre Navidrome</div>
-                    <div className="kpi-val tabular">
-                      {hasNavDir ? formatBytesShort(analysis.y_free_bytes) : 'Non configuré'}
-                    </div>
-                    <div className="kpi-sub">
-                      {hasNavDir ? config.navidrome_music_dir : 'Optionnel (Configuration)'}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="action-row">
                   {destMode === 'new' ? (
-                    <div className="folder-field">
-                      <span className="folder-prefix">{config.local_music_dir}\</span>
-                      <input
-                        className="text-input plain"
-                        type="text"
-                        value={folderName}
-                        onChange={(e) => setFolderName(e.target.value)}
-                        disabled={jobRunning}
-                      />
-                    </div>
+                    <input
+                      className="text-input plain grow"
+                      type="text"
+                      value={folderName}
+                      onChange={(e) => setFolderName(e.target.value)}
+                      disabled={jobRunning}
+                      title={`${config.local_music_dir}\\${folderName}`}
+                      aria-label="Nom du dossier"
+                    />
                   ) : (
-                    <div className="folder-field">
-                      <span className="folder-prefix">Playlist cible :</span>
-                      <select
-                        className="select-input"
-                        value={targetExistingPlaylist}
-                        onChange={(e) => setTargetExistingPlaylist(e.target.value)}
-                        disabled={jobRunning}
-                      >
-                        {(playlistsData?.playlists || []).map((pl) => (
-                          <option key={pl.local_path} value={pl.name}>
-                            {pl.name} ({pl.track_count} titres — {formatBytesShort(pl.total_bytes)})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    <select
+                      className="select-input grow"
+                      value={targetExistingPlaylist}
+                      onChange={(e) => setTargetExistingPlaylist(e.target.value)}
+                      disabled={jobRunning}
+                      aria-label="Playlist cible"
+                    >
+                      {(playlistsData?.playlists || []).map((pl) => (
+                        <option key={pl.local_path} value={pl.name}>
+                          {pl.name} ({pl.track_count})
+                        </option>
+                      ))}
+                    </select>
                   )}
+                </div>
+
+                <div className="form-row">
+                  <select
+                    className="select-input"
+                    value={quality}
+                    onChange={(e) => {
+                      const nextQ = e.target.value;
+                      setQuality(nextQ);
+                      if (analysis && urlInput.trim()) {
+                        void handleAnalyze(undefined, nextQ);
+                      }
+                    }}
+                    disabled={jobRunning || analyzing}
+                    aria-label="Qualité"
+                  >
+                    {QUALITY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
 
                   {hasNavDir && (
                     <label className="checkbox-label">
@@ -788,22 +832,16 @@ export default function App() {
                         onChange={(e) => setAutoNavidrome(e.target.checked)}
                         disabled={jobRunning}
                       />
-                      <span>Synchroniser dans Navidrome</span>
+                      <span>Envoyer sur Navidrome</span>
                     </label>
                   )}
 
+                  <div className="grow" />
+
                   {!jobRunning ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={handleStartDownload}
-                    >
+                    <button type="button" className="btn btn-primary" onClick={handleStartDownload}>
                       <ArrowDownBox size={16} />
-                      <span>
-                        {destMode === 'existing'
-                          ? 'Télécharger et fusionner (RAM)'
-                          : 'Télécharger maintenant'}
-                      </span>
+                      <span>{destMode === 'existing' ? 'Télécharger et fusionner' : 'Télécharger'}</span>
                     </button>
                   ) : (
                     <button type="button" className="btn btn-danger" onClick={handleCancel}>
@@ -819,41 +857,11 @@ export default function App() {
               <section className="card">
                 <div className="progress-header">
                   <div className="progress-title">
-                    {progress.phase === 'analyzing' && (
-                      <>
-                        <Clock size={17} />
-                        <span>
-                          {progress.message || 'Préparation du téléchargement...'}
-                          {progress.folder_name ? ` (${progress.folder_name})` : ''}
-                        </span>
-                      </>
-                    )}
-                    {progress.phase === 'ram_dedup' && (
-                      <>
-                        <Archive size={17} />
-                        <span>
-                          Vérification bit-à-bit en RAM (Rust) vers {progress.folder_name}...
-                        </span>
-                      </>
-                    )}
-                    {progress.phase === 'navidrome_sync' && (
-                      <>
-                        <Globe size={17} />
-                        <span>Synchronisation vers Navidrome ({progress.folder_name})</span>
-                      </>
-                    )}
-                    {progress.phase === 'download' && (
-                      <>
-                        <ArrowDownBox size={17} />
-                        <span>Téléchargement en cours ({progress.folder_name})</span>
-                      </>
-                    )}
-                    {progress.phase === 'done' && (
-                      <>
-                        <Check size={17} />
-                        <span>Opération terminée ({progress.folder_name})</span>
-                      </>
-                    )}
+                    {phaseInfo.icon}
+                    <span className="ellipsis">
+                      {phaseInfo.text}
+                      {progress.folder_name ? ` — ${progress.folder_name}` : ''}
+                    </span>
                   </div>
                   <div className="progress-pct tabular">
                     {safeNum(progress.percent, 0).toFixed(1)} %
@@ -867,58 +875,35 @@ export default function App() {
                   />
                 </div>
 
-                <div className="kpis">
-                  <div className="kpi-box">
-                    <div className="kpi-label">Volume transféré</div>
-                    <div className="kpi-val tabular">
-                      {formatBytesShort(progress.downloaded_bytes)}
-                    </div>
-                    <div className="kpi-sub tabular">
-                      sur {formatBytes(progress.total_estimated_bytes)}
-                    </div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Temps passé</div>
-                    <div className="kpi-val tabular">{formatDuration(progress.elapsed_sec)}</div>
-                    <div className="kpi-sub">Depuis le lancement</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">ETA (temps restant)</div>
-                    <div className="kpi-val tabular">
-                      {progress.phase === 'done' ? '00:00' : formatDuration(progress.eta_sec)}
-                    </div>
-                    <div className="kpi-sub tabular">Débit : {formatSpeed(progress.speed_bps)}</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Avancement morceaux</div>
-                    <div className="kpi-val tabular">
-                      {progress.completed_tracks} / {progress.total_tracks}
-                    </div>
-                    <div className="kpi-sub">
-                      {progress.failed_tracks > 0
-                        ? `${progress.failed_tracks} erreur(s)`
-                        : 'Aucune erreur'}
-                    </div>
-                  </div>
+                <div className="stats">
+                  <Stat value={`${progress.completed_tracks} / ${progress.total_tracks}`} label="morceaux" />
+                  {failedCount > 0 && <Stat value={failedCount} label="en erreur" tone="err" />}
+                  <Stat
+                    value={formatBytesShort(progress.downloaded_bytes)}
+                    label={`sur ${formatBytesShort(progress.total_estimated_bytes)}`}
+                  />
+                  {progress.phase !== 'done' && <Stat value={formatSpeed(progress.speed_bps)} label="débit" />}
+                  {progress.phase !== 'done' && <Stat value={formatDuration(progress.eta_sec)} label="restant" />}
+                  <Stat value={formatDuration(progress.elapsed_sec)} label="écoulé" />
                 </div>
 
                 {progress.phase === 'done' && !jobRunning && progress.folder_name && (
-                  <div className="action-row">
-                    <div className="alert alert-info" style={{ flex: 1 }}>
-                      <Info size={16} />
-                      <span>
-                        Fichiers prêts pour {progress.folder_name}.
-                        {progress.navidrome_m3u ? ' Playlist .m3u8 mise à jour sur Navidrome.' : ''}
-                      </span>
-                    </div>
+                  <div className="form-row end">
+                    {progress.navidrome_m3u && <span className="muted small grow">Playlist envoyée sur Navidrome.</span>}
+                    {showRetry && (
+                      <button type="button" className="btn btn-secondary" onClick={handleStartDownload}>
+                        <ArrowDownBox size={16} />
+                        <span>Réessayer les {failedCount} erreurs</span>
+                      </button>
+                    )}
                     {hasNavDir && !progress.navidrome_m3u && (
                       <button
                         type="button"
-                        className="btn btn-primary"
+                        className="btn btn-secondary"
                         onClick={() => handleSyncNavidrome(progress.folder_name!)}
                       >
                         <Plus size={16} />
-                        <span>Ajouter à Navidrome</span>
+                        <span>Envoyer sur Navidrome</span>
                       </button>
                     )}
                     {hasNavUrl && (
@@ -936,286 +921,159 @@ export default function App() {
               </section>
             )}
 
-            {dedupReport && (
-              <section className="card">
-                <div className="section-head">
-                  <div className="section-title">
-                    <Archive size={18} />
-                    <span>
-                      Rapport vérification bit-à-bit en RAM (Rust) — {dedupReport.target_playlist}
-                    </span>
-                  </div>
-                  <span className="badge badge-ok">
-                    {formatRamSpeed(dedupReport.speed_mbps)} en {dedupReport.duration_ms} ms
-                  </span>
-                </div>
-
-                <div className="kpis" style={{ marginTop: 0 }}>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Vitesse RAM mesurée</div>
-                    <div className="kpi-val tabular">{formatRamSpeed(dedupReport.speed_mbps)}</div>
-                    <div className="kpi-sub tabular">Durée : {dedupReport.duration_ms} ms</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Données comparées en RAM</div>
-                    <div className="kpi-val tabular">
-                      {formatBytesShort(dedupReport.bytes_verified_ram)}
-                    </div>
-                    <div className="kpi-sub tabular">
-                      {dedupReport.scanned_files} fichier(s) analysé(s)
-                    </div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Nouveaux titres ajoutés</div>
-                    <div className="kpi-val tabular">{dedupReport.added_files}</div>
-                    <div className="kpi-sub">
-                      {dedupReport.m3u8_updated ? 'Playlist .m3u8 mise à jour' : 'Scan seul'}
-                    </div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Doublons exacts bloqués</div>
-                    <div className="kpi-val tabular">{dedupReport.duplicates_skipped}</div>
-                    <div className="kpi-sub">Identiques bit-à-bit en RAM</div>
-                  </div>
-                </div>
-
-                {dedupReport.duplicates.length > 0 && (
-                  <div className="table-wrap">
-                    <div className="tracks-scroll" style={{ maxHeight: 180 }}>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Fichier candidat / doublon</th>
-                            <th>Identique à l&apos;existant</th>
-                            <th style={{ width: 110 }}>Taille</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {dedupReport.duplicates.map((d, i) => (
-                            <tr key={`${d.candidate_file}-${i}`}>
-                              <td className="track-name">{d.candidate_file}</td>
-                              <td className="track-sub">{d.existing_file}</td>
-                              <td className="tabular">{formatBytesShort(d.size_bytes)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-              </section>
-            )}
+            {dedupReport && renderDedup(dedupReport)}
 
             {displayedTracks.length > 0 && (
-              <section className="card">
-                <div className="section-head">
-                  <div className="section-title">
-                    <ListIcon size={17} />
-                    <span>Morceaux ({displayedTracks.length})</span>
-                  </div>
-                </div>
+              <section className="card card-flush">
                 <div className="table-wrap">
-                  <div className="tracks-scroll">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th style={{ width: 46 }}>#</th>
-                          <th>Titre &amp; Artiste</th>
-                          <th style={{ width: 90 }}>Durée</th>
-                          <th style={{ width: 110 }}>Taille</th>
-                          <th style={{ width: 150 }}>Statut</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {displayedTracks.map((tr) => {
-                          const st = statusLabel(
-                            tr.status || (tr.already_exists ? 'skipped' : 'waiting')
-                          );
-                          const bytesVal =
-                            tr.status === 'done' || tr.status === 'skipped'
-                              ? tr.size_bytes || tr.existing_bytes || tr.estimated_bytes
-                              : tr.estimated_bytes;
-                          return (
-                            <tr key={`${tr.index}-${tr.filename}`}>
-                              <td className="tabular">{tr.index}</td>
-                              <td>
-                                <div className="track-cell">
-                                  {tr.cover_url ? (
-                                    <img className="thumb-sm" src={tr.cover_url} alt={tr.title} />
-                                  ) : (
-                                    <div className="thumb-sm" />
-                                  )}
-                                  <div>
-                                    <div className="track-name">{tr.title}</div>
-                                    <div className="track-sub">
-                                      {tr.artist}
-                                      {tr.album ? ` — ${tr.album}` : ''}
-                                    </div>
-                                  </div>
+                  <table className="tracks">
+                    <thead>
+                      <tr>
+                        <th className="col-idx">#</th>
+                        <th>Titre</th>
+                        <th className="col-num hide-sm">Durée</th>
+                        <th className="col-num hide-md">Taille</th>
+                        <th className="col-status">Statut</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {displayedTracks.map((tr) => {
+                        const st = statusLabel(tr.status || (tr.already_exists ? 'skipped' : 'waiting'));
+                        const bytesVal =
+                          tr.status === 'done' || tr.status === 'skipped'
+                            ? tr.size_bytes || tr.existing_bytes || tr.estimated_bytes
+                            : tr.estimated_bytes;
+                        return (
+                          <tr key={`${tr.index}-${tr.filename}`}>
+                            <td className="col-idx tabular muted">{tr.index}</td>
+                            <td>
+                              <div className="track-cell">
+                                {tr.cover_url ? (
+                                  <img className="thumb-sm" src={tr.cover_url} alt="" loading="lazy" />
+                                ) : (
+                                  <div className="thumb-sm" />
+                                )}
+                                <div className="track-text">
+                                  <div className="track-name">{tr.title}</div>
+                                  <div className="track-sub">{tr.artist}</div>
                                 </div>
-                              </td>
-                              <td className="tabular">
-                                {tr.duration > 0 ? formatDuration(tr.duration) : '—'}
-                              </td>
-                              <td className="tabular">{formatBytesShort(bytesVal)}</td>
-                              <td>
-                                <span className={`badge ${st.cls}`}>
-                                  {st.text}
-                                  {tr.status === 'downloading' &&
-                                  typeof tr.percent === 'number' &&
-                                  tr.percent > 0
-                                    ? ` (${tr.percent.toFixed(0)}%)`
-                                    : ''}
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                              </div>
+                            </td>
+                            <td className="col-num tabular muted hide-sm">
+                              {tr.duration > 0 ? formatDuration(tr.duration) : '—'}
+                            </td>
+                            <td className="col-num tabular muted hide-md">{formatBytesShort(bytesVal)}</td>
+                            <td className="col-status">
+                              <span className={`badge ${st.cls}`} title={tr.error || undefined}>
+                                {st.text}
+                                {tr.status === 'downloading' && typeof tr.percent === 'number' && tr.percent > 1
+                                  ? ` ${tr.percent.toFixed(0)} %`
+                                  : ''}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </section>
             )}
 
             {!analysis && !progress && (
-              <section className="card empty-state">
-                <Play size={28} />
-                <p style={{ marginTop: 10, marginBottom: 4, fontWeight: 600, color: '#111827' }}>
-                  Colle un lien ci-dessus pour estimer le poids (Mo / Go) et télécharger
-                </p>
-                <p style={{ margin: 0, fontSize: 13 }}>
-                  Compatible Deezer, YouTube et SoundCloud — création ou fusion sans doublon en RAM.
-                </p>
-              </section>
+              <div className="empty-state">
+                <Play size={26} />
+                <p>Colle un lien de playlist, d&apos;album ou de morceau, puis Analyser.</p>
+              </div>
             )}
           </>
         )}
 
         {tab === 'navidrome' && (
           <>
-            <section className="card">
-              <div className="section-head">
+            <section className="card card-flush">
+              <div className="section-head padded">
                 <div className="section-title">
-                  <Globe size={18} />
-                  <span>Playlists locales &amp; Synchronisation Navidrome</span>
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={refreshPlaylists}
-                    disabled={loadingPlaylists}
-                  >
-                    <Clock size={14} />
-                    <span>{loadingPlaylists ? 'Actualisation...' : 'Actualiser'}</span>
-                  </button>
-                  {hasNavUrl && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => openTarget(config.navidrome_url)}
-                    >
-                      <ExternalLink size={14} />
-                      <span>Ouvrir Navidrome</span>
-                    </button>
+                  <ListIcon size={16} />
+                  <span>Playlists</span>
+                  {playlistsData && (
+                    <span className="muted small">
+                      {playlistsData.playlists.length} · {formatBytesShort(playlistsData.q_free_bytes)} libres
+                      {hasNavDir && ` · Navidrome ${formatBytesShort(playlistsData.y_free_bytes)} libres`}
+                    </span>
                   )}
                 </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={refreshPlaylists}
+                  disabled={loadingPlaylists}
+                >
+                  <Clock size={14} />
+                  <span>{loadingPlaylists ? 'Actualisation…' : 'Actualiser'}</span>
+                </button>
               </div>
-
-              {playlistsData && (
-                <div className="kpis" style={{ marginTop: 0, marginBottom: 14 }}>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Serveur Navidrome</div>
-                    <div className="kpi-val">
-                      {hasNavUrl ? (playlistsData.navidrome_online ? 'En ligne' : 'Hors ligne') : 'Non configuré'}
-                    </div>
-                    <div className="kpi-sub">{config.navidrome_url || 'Définir dans Configuration'}</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Playlists détectées</div>
-                    <div className="kpi-val tabular">{playlistsData.playlists.length}</div>
-                    <div className="kpi-sub">{config.local_music_dir}</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Espace libre local</div>
-                    <div className="kpi-val tabular">
-                      {formatBytesShort(playlistsData.q_free_bytes)}
-                    </div>
-                    <div className="kpi-sub">Disque local</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Espace libre Navidrome</div>
-                    <div className="kpi-val tabular">
-                      {hasNavDir ? formatBytesShort(playlistsData.y_free_bytes) : '—'}
-                    </div>
-                    <div className="kpi-sub">{config.navidrome_music_dir || 'Optionnel'}</div>
-                  </div>
-                </div>
-              )}
 
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
                       <th>Playlist</th>
-                      <th style={{ width: 90 }}>Titres</th>
-                      <th style={{ width: 110 }}>Taille</th>
-                      <th style={{ width: 175 }}>État Navidrome</th>
-                      <th style={{ width: 320, textAlign: 'right' }}>Actions</th>
+                      <th className="col-num hide-sm">Titres</th>
+                      <th className="col-num hide-md">Taille</th>
+                      {hasNavDir && <th className="hide-sm">Navidrome</th>}
+                      <th className="col-actions" />
                     </tr>
                   </thead>
                   <tbody>
                     {(playlistsData?.playlists || []).map((pl) => (
                       <tr key={pl.local_path}>
-                        <td>
+                        <td className="name-cell">
                           <div className="track-name">{pl.name}</div>
-                          <div className="track-sub">{pl.local_path}</div>
+                          <div className="track-sub show-sm-only">{pl.track_count} titres</div>
                         </td>
-                        <td className="tabular">{pl.track_count}</td>
-                        <td className="tabular">{formatBytesShort(pl.total_bytes)}</td>
-                        <td>
-                          {!hasNavDir ? (
-                            <span className="badge">Local uniquement</span>
-                          ) : pl.synced ? (
-                            <span className="badge badge-ok">
-                              Synchronisée ({pl.nas_track_count}/{pl.track_count})
-                            </span>
-                          ) : (
-                            <span className="badge badge-warn">
-                              À synchroniser ({pl.nas_track_count}/{pl.track_count})
-                            </span>
-                          )}
-                        </td>
-                        <td>
+                        <td className="col-num tabular muted hide-sm">{pl.track_count}</td>
+                        <td className="col-num tabular muted hide-md">{formatBytesShort(pl.total_bytes)}</td>
+                        {hasNavDir && (
+                          <td className="hide-sm">
+                            {pl.synced ? (
+                              <span className="badge badge-ok">À jour</span>
+                            ) : (
+                              <span className="badge badge-warn">
+                                {pl.nas_track_count}/{pl.track_count}
+                              </span>
+                            )}
+                          </td>
+                        )}
+                        <td className="col-actions">
                           <div className="row-actions">
                             <button
                               type="button"
-                              className="btn btn-secondary btn-sm"
+                              className="icon-btn bordered"
                               onClick={() => openTarget(pl.local_path)}
-                              title="Ouvrir le dossier local"
+                              title="Ouvrir le dossier"
                             >
                               <Folder size={14} />
                             </button>
                             <button
                               type="button"
-                              className="btn btn-secondary btn-sm"
+                              className="icon-btn bordered"
                               disabled={scanningRam !== null}
                               onClick={() => handleScanRam(pl.name)}
-                              title="Vérifier doublons bit-à-bit en RAM (Rust)"
+                              title="Chercher les doublons"
                             >
                               <Archive size={14} />
-                              <span>{scanningRam === pl.name ? 'Scan...' : 'Vérif. RAM'}</span>
                             </button>
                             {hasNavDir && (
                               <button
                                 type="button"
-                                className="btn btn-primary btn-sm"
+                                className="btn btn-secondary btn-sm"
                                 disabled={jobRunning}
                                 onClick={() => handleSyncNavidrome(pl.name)}
+                                title="Envoyer sur Navidrome"
                               >
                                 <Plus size={14} />
-                                <span>{pl.synced ? 'Re-sync' : 'Navidrome'}</span>
+                                <span className="hide-sm">{pl.synced ? 'Renvoyer' : 'Navidrome'}</span>
                               </button>
                             )}
                           </div>
@@ -1224,8 +1082,8 @@ export default function App() {
                     ))}
                     {(!playlistsData || playlistsData.playlists.length === 0) && (
                       <tr>
-                        <td colSpan={5} style={{ textAlign: 'center', padding: 24, color: '#5b6474' }}>
-                          Aucune playlist trouvée dans {config.local_music_dir || 'le dossier local'}.
+                        <td colSpan={5} className="empty-cell">
+                          Aucune playlist dans {config.local_music_dir || 'le dossier local'}.
                         </td>
                       </tr>
                     )}
@@ -1234,140 +1092,102 @@ export default function App() {
               </div>
             </section>
 
-            {dedupReport && (
-              <section className="card">
-                <div className="section-head">
-                  <div className="section-title">
-                    <Archive size={18} />
-                    <span>Rapport vérification RAM — {dedupReport.target_playlist}</span>
-                  </div>
-                  <span className="badge badge-ok">
-                    {formatRamSpeed(dedupReport.speed_mbps)} en {dedupReport.duration_ms} ms
-                  </span>
-                </div>
-                <div className="kpis" style={{ marginTop: 0 }}>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Vitesse RAM</div>
-                    <div className="kpi-val tabular">{formatRamSpeed(dedupReport.speed_mbps)}</div>
-                    <div className="kpi-sub tabular">{dedupReport.duration_ms} ms</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Données vérifiées</div>
-                    <div className="kpi-val tabular">
-                      {formatBytesShort(dedupReport.bytes_verified_ram)}
-                    </div>
-                    <div className="kpi-sub tabular">{dedupReport.scanned_files} pistes</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Doublons exacts</div>
-                    <div className="kpi-val tabular">{dedupReport.duplicates_skipped}</div>
-                    <div className="kpi-sub">Comparaison bit-à-bit</div>
-                  </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Pistes uniques</div>
-                    <div className="kpi-val tabular">
-                      {dedupReport.scanned_files - dedupReport.duplicates_skipped}
-                    </div>
-                    <div className="kpi-sub">Intégrité validée</div>
-                  </div>
-                </div>
-              </section>
-            )}
+            {dedupReport && renderDedup(dedupReport)}
           </>
         )}
 
         {tab === 'settings' && (
           <section className="card">
-            <div className="section-head">
-              <div className="section-title">
-                <Gears size={18} />
-                <span>Configuration &amp; Prérequis</span>
-              </div>
-            </div>
-
-            <div className="alert alert-info" style={{ marginBottom: 16 }}>
-              <Info size={18} />
-              <span>
-                Prérequis : Python 3.10+ (`yt-dlp`, `mutagen`, `requests`), `ffmpeg` dans le PATH,
-                et un dossier de musique local (plus un dossier/URL Navidrome si tu souhaites la
-                synchronisation automatique).
-              </span>
-            </div>
-
             <form className="form-grid" onSubmit={handleSaveConfig}>
               <div className="field-group">
-                <label className="field-label">Dossier local des musiques (obligatoire)</label>
+                <label className="field-label">Dossier de musique</label>
                 <input
                   className="text-input plain"
                   type="text"
                   required
-                  placeholder="Ex : Q:\Musiques ou C:\Users\Nom\Music"
+                  placeholder="Q:\Musiques"
                   value={config.local_music_dir}
                   onChange={(e) => setConfig({ ...config, local_music_dir: e.target.value })}
                 />
-                <span className="field-help">
-                  Emplacement où chaque playlist téléchargée sera enregistrée en MP3 320k.
-                </span>
+                <span className="field-help">Chaque playlist y est enregistrée dans son propre dossier.</span>
               </div>
 
               <div className="field-group">
-                <label className="field-label">
-                  Dossier bibliothèque Navidrome / NAS (optionnel)
-                </label>
+                <label className="field-label">Format par défaut</label>
+                <select
+                  className="select-input"
+                  value={config.audio_quality || 'mp3_320'}
+                  onChange={(e) => {
+                    const q = e.target.value;
+                    setConfig({ ...config, audio_quality: q });
+                    setQuality(q);
+                  }}
+                >
+                  {QUALITY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field-sep">Navidrome (facultatif)</div>
+
+              <div className="field-group">
+                <label className="field-label">Dossier de la bibliothèque</label>
                 <input
                   className="text-input plain"
                   type="text"
-                  placeholder="Ex : Y:\musique (laisser vide si pas de Navidrome)"
+                  placeholder="Y:\musique"
                   value={config.navidrome_music_dir}
                   onChange={(e) => setConfig({ ...config, navidrome_music_dir: e.target.value })}
                 />
-                <span className="field-help">
-                  Dossier monté ou partagé lu par Navidrome (les MP3 et fichiers .m3u8 y seront
-                  copiés).
-                </span>
               </div>
 
               <div className="field-group">
-                <label className="field-label">URL du serveur Navidrome (optionnel)</label>
+                <label className="field-label">Adresse du serveur</label>
                 <input
                   className="text-input plain"
                   type="text"
-                  placeholder="Ex : http://192.168.1.X:4533/"
+                  placeholder="http://192.168.1.26:45"
                   value={config.navidrome_url}
                   onChange={(e) => setConfig({ ...config, navidrome_url: e.target.value })}
                 />
-                <span className="field-help">
-                  Utilisée pour vérifier l&apos;état en ligne et ouvrir ton interface Navidrome en 1
-                  clic.
-                </span>
               </div>
 
               <div className="field-group">
-                <label className="field-label">
-                  Dossier secondaire pour les playlists .m3u8 (optionnel)
-                </label>
+                <label className="field-label">Copie des playlists .m3u8</label>
                 <input
                   className="text-input plain"
                   type="text"
-                  placeholder="Ex : C:\Users\Nom\Music\Playlists"
+                  placeholder="C:\Users\Nom\Music\Playlists"
                   value={config.user_playlists_dir}
                   onChange={(e) => setConfig({ ...config, user_playlists_dir: e.target.value })}
                 />
               </div>
 
-              <div className="action-row" style={{ marginTop: 6 }}>
-                <span className="field-help">
-                  Stockée localement dans %APPDATA%\me.gastinel.musicdl\config.json
+              <div className="form-row end">
+                <span className="field-help grow">
+                  Nécessite Python 3.11+, ffmpeg et deno.
                 </span>
                 <button type="submit" className="btn btn-primary" disabled={savingConfig}>
                   <Check size={16} />
-                  <span>{savingConfig ? 'Enregistrement...' : 'Enregistrer la configuration'}</span>
+                  <span>{savingConfig ? 'Enregistrement…' : 'Enregistrer'}</span>
                 </button>
               </div>
             </form>
           </section>
         )}
       </main>
+    </div>
+  );
+}
+
+function Stat({ value, label, tone }: { value: React.ReactNode; label: string; tone?: 'err' }) {
+  return (
+    <div className={`stat ${tone === 'err' ? 'stat-err' : ''}`}>
+      <span className="stat-val tabular">{value}</span>
+      <span className="stat-label">{label}</span>
     </div>
   );
 }

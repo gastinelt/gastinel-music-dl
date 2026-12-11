@@ -2,12 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_audio_quality() -> String {
+    "mp3_320".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub local_music_dir: String,
     pub navidrome_music_dir: String,
     pub navidrome_url: String,
     pub user_playlists_dir: String,
+    #[serde(default = "default_audio_quality")]
+    pub audio_quality: String,
     pub configured: bool,
 }
 
@@ -21,6 +27,7 @@ impl Default for AppConfig {
             navidrome_music_dir: String::new(),
             navidrome_url: String::new(),
             user_playlists_dir: String::new(),
+            audio_quality: default_audio_quality(),
             configured: false,
         }
     }
