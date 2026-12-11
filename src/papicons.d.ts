@@ -8,6 +8,7 @@ declare module '@getpapillon/papicons' {
   export const AlertCircle: React.FC<IconProps>;
   export const Archive: React.FC<IconProps>;
   export const ArrowDownBox: React.FC<IconProps>;
+  export const ArrowRight: React.FC<IconProps>;
   export const Check: React.FC<IconProps>;
   export const Clock: React.FC<IconProps>;
   export const Cross: React.FC<IconProps>;

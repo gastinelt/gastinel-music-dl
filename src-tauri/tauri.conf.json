@@ -14,8 +14,8 @@
         "title": "Gastinel Music Downloader",
         "width": 1180,
         "height": 800,
-        "minWidth": 960,
-        "minHeight": 640,
+        "minWidth": 480,
+        "minHeight": 480,
         "resizable": true,
         "fullscreen": false
       }

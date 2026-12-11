@@ -37,14 +37,20 @@ fn read_file_into_ram(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn collect_mp3_paths(dir: &Path) -> Vec<PathBuf> {
+fn is_supported_audio(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("opus")
+        || ext.eq_ignore_ascii_case("flac")
+}
+
+fn collect_audio_paths(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file() {
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if ext.eq_ignore_ascii_case("mp3") {
+                    if is_supported_audio(ext) {
                         out.push(p);
                     }
                 }
@@ -76,8 +82,8 @@ pub fn merge_with_ram_dedup(
         .map_err(|e| format!("Impossible de créer {}: {}", target_dir.display(), e))?;
 
     let started = Instant::now();
-    let existing_paths = collect_mp3_paths(target_dir);
-    let candidate_paths = collect_mp3_paths(source_dir);
+    let existing_paths = collect_audio_paths(target_dir);
+    let candidate_paths = collect_audio_paths(source_dir);
 
     let mut bytes_verified_ram: u64 = 0;
 
@@ -142,9 +148,13 @@ pub fn merge_with_ram_dedup(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("piste");
+                let ext = cand_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mp3");
                 let mut n = 2usize;
                 loop {
-                    let try_name = format!("{} ({}).mp3", stem, n);
+                    let try_name = format!("{} ({}).{}", stem, n, ext);
                     let try_path = target_dir.join(&try_name);
                     if !try_path.exists() {
                         dest_path = try_path;
@@ -206,7 +216,7 @@ pub fn scan_playlist_ram(target_dir: &Path, playlist_name: &str) -> Result<Dedup
         return Err(format!("Dossier introuvable: {}", target_dir.display()));
     }
     let started = Instant::now();
-    let files = collect_mp3_paths(target_dir);
+    let files = collect_audio_paths(target_dir);
     let mut bytes_verified_ram: u64 = 0;
 
     let mut by_size: HashMap<u64, Vec<(PathBuf, Option<Vec<u8>>)>> = HashMap::new();

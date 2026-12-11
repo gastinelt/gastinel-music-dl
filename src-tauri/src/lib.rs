@@ -55,8 +55,32 @@ fn find_worker_script() -> Result<PathBuf, String> {
     Err("Script moteur introuvable (worker/engine.py)".to_string())
 }
 
+/// Interpréteur Python du moteur. yt-dlp >= 2026.12 (correctifs YouTube) exige
+/// Python 3.11+ : on passe par le lanceur `py -3` (dernier Python 3 installé)
+/// plutôt que `python`, qui peut pointer sur un 3.10. `GMD_PYTHON` force un chemin.
+fn python_launcher() -> &'static (String, Vec<String>) {
+    static LAUNCHER: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
+    LAUNCHER.get_or_init(|| {
+        if let Ok(p) = std::env::var("GMD_PYTHON") {
+            if !p.trim().is_empty() {
+                return (p, Vec::new());
+            }
+        }
+        let mut probe = Command::new("py");
+        probe.args(["-3", "-c", "import yt_dlp"]);
+        #[cfg(windows)]
+        probe.creation_flags(CREATE_NO_WINDOW);
+        if probe.output().map(|o| o.status.success()).unwrap_or(false) {
+            return ("py".to_string(), vec!["-3".to_string()]);
+        }
+        ("python".to_string(), Vec::new())
+    })
+}
+
 fn build_python_command(script: &PathBuf, args: &[&str], cfg: &AppConfig) -> Command {
-    let mut cmd = Command::new("python");
+    let (exe, pre_args) = python_launcher();
+    let mut cmd = Command::new(exe);
+    cmd.args(pre_args);
     cmd.arg("-u").arg(script);
     for a in args {
         cmd.arg(a);
@@ -66,6 +90,7 @@ fn build_python_command(script: &PathBuf, args: &[&str], cfg: &AppConfig) -> Com
     cmd.env("GMD_NAVIDROME_DIR", &cfg.navidrome_music_dir);
     cmd.env("GMD_USER_PLAYLISTS_DIR", &cfg.user_playlists_dir);
     cmd.env("GMD_NAVIDROME_URL", &cfg.navidrome_url);
+    cmd.env("GMD_AUDIO_QUALITY", &cfg.audio_quality);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -135,8 +160,9 @@ fn save_app_config(cfg: AppConfig) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn analyze_url(url: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_sync_worker(&["analyze", url.trim()]))
+async fn analyze_url(url: String, quality: Option<String>) -> Result<Value, String> {
+    let q = quality.unwrap_or_else(|| load_config().audio_quality);
+    tauri::async_runtime::spawn_blocking(move || run_sync_worker(&["analyze", url.trim(), q.trim()]))
         .await
         .map_err(|e| format!("Erreur tâche analyse: {}", e))?
 }
@@ -256,8 +282,10 @@ fn start_download(
     url: String,
     folder_name: String,
     auto_navidrome: bool,
+    quality: Option<String>,
 ) -> Result<(), String> {
     let auto_flag = if auto_navidrome { "1" } else { "0" };
+    let q = quality.unwrap_or_else(|| load_config().audio_quality);
     spawn_background_job(
         app,
         state,
@@ -267,6 +295,7 @@ fn start_download(
             url.trim().to_string(),
             folder_name.trim().to_string(),
             auto_flag.to_string(),
+            q,
         ],
     )
 }
@@ -278,9 +307,15 @@ fn start_merge_download(
     url: String,
     target_playlist: String,
     auto_navidrome: bool,
+    quality: Option<String>,
 ) -> Result<(), String> {
     let script = find_worker_script()?;
-    let cfg = load_config();
+    let mut cfg = load_config();
+    if let Some(q) = quality {
+        if !q.trim().is_empty() {
+            cfg.audio_quality = q;
+        }
+    }
 
     let mut guard = state.job.lock().map_err(|_| "Verrou d'état occupé")?;
     if guard.running {
@@ -467,6 +502,69 @@ fn cancel_job(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Teste un serveur Navidrome pour l'écran de première configuration :
+/// connexion TCP puis, en http, une requête GET / dont le code doit être < 500.
+#[tauri::command]
+async fn test_navidrome(url: String) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let raw = url.trim();
+    let (is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, raw)
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return Err("Adresse vide".to_string());
+    }
+    let with_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:{}", host_port, if is_https { 443 } else { 80 })
+    };
+    let addr = with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("Adresse invalide : {}", e))?
+        .next()
+        .ok_or_else(|| "Adresse introuvable".to_string())?;
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    if is_https {
+        return Ok(true);
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        host_port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    Ok(code > 0 && code < 500)
+}
+
+/// Indique si un dossier existe (écran de première configuration).
+#[tauri::command]
+fn folder_exists(path: String) -> bool {
+    let p = path.trim();
+    !p.is_empty() && std::path::Path::new(p).is_dir()
+}
+
 #[tauri::command]
 fn open_target(target: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -540,6 +638,8 @@ pub fn run() {
             get_job_status,
             cancel_job,
             open_target,
+            test_navidrome,
+            folder_exists,
         ])
         .run(tauri::generate_context!())
         .expect("Erreur lors du démarrage de Gastinel Music Downloader");
